@@ -8,7 +8,7 @@ const PENDING_FOLDER_ID = process.env.PENDING_FOLDER_ID ?? "1eLWE5P_DujBPEU_Ql5r
 const PUBLISHED_FOLDER_ID = process.env.PUBLISHED_FOLDER_ID ?? "1QPx4yzE3jfVrbZiQf2QHqiBqUUkyFrAQ";
 const INSTAGRAM_PAGE_ID = process.env.INSTAGRAM_PAGE_ID ?? "17841442370988386";
 const FACEBOOK_PAGE_ID = process.env.FACEBOOK_PAGE_ID ?? "1557016144156183";
-const BUFFER_TIKTOK_PROFILE_ID = process.env.BUFFER_TIKTOK_PROFILE_ID ?? "6b194ce75ead0a865d6c9bb1";
+const BUFFER_TIKTOK_PROFILE_ID = process.env.BUFFER_TIKTOK_PROFILE_ID?.trim();
 const GRAPH_API_BASE = "https://graph.facebook.com/v21.0";
 
 function requireEnv(name: string): string {
@@ -157,13 +157,30 @@ async function publishToFacebook(
   return data.id;
 }
 
+async function resolveBufferTikTokProfileId(bufferToken: string): Promise<string> {
+  if (BUFFER_TIKTOK_PROFILE_ID) return BUFFER_TIKTOK_PROFILE_ID;
+  const res = await fetch("https://api.bufferapp.com/1/profiles.json", {
+    headers: { Authorization: `Bearer ${bufferToken}` },
+  });
+  const profiles = await res.json();
+  if (!res.ok || !Array.isArray(profiles)) {
+    throw new Error(`Buffer profiles lookup failed: ${JSON.stringify(profiles)}`);
+  }
+  const tiktok = profiles.find((p: { service?: string }) => p.service === "tiktok");
+  if (!tiktok?.id) {
+    throw new Error("No TikTok profile found in Buffer account");
+  }
+  return tiktok.id;
+}
+
 async function publishToTikTokViaBuffer(
   bufferToken: string,
   videoUrl: string,
   text: string,
 ): Promise<void> {
+  const profileId = await resolveBufferTikTokProfileId(bufferToken);
   const params = new URLSearchParams();
-  params.append("profile_ids[]", BUFFER_TIKTOK_PROFILE_ID);
+  params.append("profile_ids[]", profileId);
   params.append("text", text);
   params.append("now", "true");
   params.append("media[video]", videoUrl);
