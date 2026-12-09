@@ -157,44 +157,41 @@ async function publishToFacebook(
   return data.id;
 }
 
-async function resolveBufferTikTokProfileId(bufferToken: string): Promise<string> {
-  if (BUFFER_TIKTOK_PROFILE_ID) return BUFFER_TIKTOK_PROFILE_ID;
-  const res = await fetch("https://api.bufferapp.com/1/profiles.json", {
-    headers: { Authorization: `Bearer ${bufferToken}` },
-  });
-  const profiles = await res.json();
-  if (!res.ok || !Array.isArray(profiles)) {
-    throw new Error(`Buffer profiles lookup failed: ${JSON.stringify(profiles)}`);
-  }
-  const tiktok = profiles.find((p: { service?: string }) => p.service === "tiktok");
-  if (!tiktok?.id) {
-    throw new Error("No TikTok profile found in Buffer account");
-  }
-  return tiktok.id;
-}
-
 async function publishToTikTokViaBuffer(
   bufferToken: string,
   videoUrl: string,
   text: string,
 ): Promise<void> {
-  const profileId = await resolveBufferTikTokProfileId(bufferToken);
-  const params = new URLSearchParams();
-  params.append("profile_ids[]", profileId);
-  params.append("text", text);
-  params.append("now", "true");
-  params.append("media[video]", videoUrl);
-
-  const res = await fetch("https://api.bufferapp.com/1/updates/create.json", {
+  const channelId = BUFFER_TIKTOK_PROFILE_ID || "6b196dd55ead0a865d6e8704";
+  const res = await fetch("https://api.buffer.com/graphql", {
     method: "POST",
     headers: {
       Authorization: `Bearer ${bufferToken}`,
-      "Content-Type": "application/x-www-form-urlencoded",
+      "Content-Type": "application/json",
     },
-    body: params,
+    body: JSON.stringify({
+      query: `mutation CreatePost($input: CreatePostInput!) {
+        createPost(input: $input) {
+          ... on PostActionSuccess { post { id } }
+          ... on MutationError { message }
+        }
+      }`,
+      variables: {
+        input: {
+          channelId,
+          text,
+          schedulingType: "automatic",
+          mode: "shareNow",
+          assets: { video: { url: videoUrl } },
+        },
+      },
+    }),
   });
-  const data = await res.json();
-  if (!res.ok) {
+  const data = (await res.json()) as {
+    data?: { createPost?: { post?: { id: string }; message?: string } };
+    errors?: unknown[];
+  };
+  if (!res.ok || data.errors || data.data?.createPost?.message) {
     throw new Error(`Buffer TikTok publish failed: ${JSON.stringify(data)}`);
   }
 }
