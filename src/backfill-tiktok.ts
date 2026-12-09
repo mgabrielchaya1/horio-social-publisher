@@ -101,7 +101,7 @@ async function main(): Promise<void> {
         schedulingType: "automatic",
         mode: i === 0 ? "shareNow" : "addToQueue",
         assets: {
-          videos: [{ url: item.media_url! }],
+          video: { url: item.media_url! },
         },
       },
     });
