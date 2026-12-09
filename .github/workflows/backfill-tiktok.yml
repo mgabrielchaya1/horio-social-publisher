@@ -1,0 +1,20 @@
+name: Backfill Instagram Reels to TikTok
+
+on:
+  workflow_dispatch:
+
+jobs:
+  backfill:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+          cache: "npm"
+      - run: npm ci
+      - run: npx tsx src/backfill-tiktok.ts
+        env:
+          META_ACCESS_TOKEN: ${{ secrets.META_ACCESS_TOKEN }}
+          BUFFER_ACCESS_TOKEN: ${{ secrets.BUFFER_ACCESS_TOKEN }}
+          INSTAGRAM_PAGE_ID: ${{ vars.INSTAGRAM_PAGE_ID || '17841442370988386' }}
