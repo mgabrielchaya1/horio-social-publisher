@@ -157,12 +157,19 @@ async function publishToFacebook(
   return data.id;
 }
 
+function formatCaptionForTikTok(text: string): string {
+  const withoutHashtags = text.replace(/#[\p{L}\p{N}_]+/gu, "").replace(/\n{3,}/g, "\n\n").trim();
+  const tiktokHashtags = "#horio #salta #turnosonline #negocioslocales #emprendedores";
+  return withoutHashtags ? `${withoutHashtags}\n\n${tiktokHashtags}` : tiktokHashtags;
+}
+
 async function publishToTikTokViaBuffer(
   bufferToken: string,
   videoUrl: string,
   text: string,
 ): Promise<void> {
   const channelId = BUFFER_TIKTOK_PROFILE_ID || "6b196dd55ead0a865d6e8704";
+  const tiktokText = formatCaptionForTikTok(text);
   const res = await fetch("https://api.buffer.com/graphql", {
     method: "POST",
     headers: {
@@ -179,7 +186,7 @@ async function publishToTikTokViaBuffer(
       variables: {
         input: {
           channelId,
-          text,
+          text: tiktokText,
           schedulingType: "automatic",
           mode: "shareNow",
           assets: { video: { url: videoUrl } },
