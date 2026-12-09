@@ -57,12 +57,14 @@ async function resolveBufferTikTokChannelId(bufferToken: string): Promise<string
   return tiktok.id;
 }
 
+const BUFFER_TIKTOK_CHANNEL_ID = process.env.BUFFER_TIKTOK_PROFILE_ID?.trim() || "6b196dd55ead0a865d6e8704";
+
 async function main(): Promise<void> {
   const metaToken = requireEnv("META_ACCESS_TOKEN");
   const bufferToken = requireEnv("BUFFER_ACCESS_TOKEN");
 
-  const channelId = await resolveBufferTikTokChannelId(bufferToken);
-  console.log(`Resolved Buffer TikTok channel ID: ${channelId}`);
+  const channelId = BUFFER_TIKTOK_CHANNEL_ID;
+  console.log(`Using Buffer TikTok channel ID: ${channelId}`);
 
   const mediaUrl = `${GRAPH_API_BASE}/${INSTAGRAM_PAGE_ID}/media?fields=id,media_type,media_url,caption,timestamp&limit=12&access_token=${encodeURIComponent(metaToken)}`;
   const igRes = await fetch(mediaUrl);
