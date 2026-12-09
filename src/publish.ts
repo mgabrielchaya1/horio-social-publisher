@@ -1,0 +1,272 @@
+interface DriveFile {
+  id: string;
+  name: string;
+  mimeType: string;
+}
+
+const PENDING_FOLDER_ID = process.env.PENDING_FOLDER_ID ?? "1eLWE5P_DujBPEU_Ql5rmkeE1RBRl1gQ8";
+const PUBLISHED_FOLDER_ID = process.env.PUBLISHED_FOLDER_ID ?? "1QPx4yzE3jfVrbZiQf2QHqiBqUUkyFrAQ";
+const INSTAGRAM_PAGE_ID = process.env.INSTAGRAM_PAGE_ID ?? "17841442370988386";
+const FACEBOOK_PAGE_ID = process.env.FACEBOOK_PAGE_ID ?? "1557016144156183";
+const BUFFER_TIKTOK_PROFILE_ID = process.env.BUFFER_TIKTOK_PROFILE_ID ?? "6b194ce75ead0a865d6c9bb1";
+const GRAPH_API_BASE = "https://graph.facebook.com/v21.0";
+
+function requireEnv(name: string): string {
+  const val = process.env[name]?.trim();
+  if (!val) throw new Error(`Missing required environment variable: ${name}`);
+  return val;
+}
+
+function extractCaptionAndHashtags(rawText: string, fallbackTitle: string): string {
+  const normalized = rawText.replace(/\r\n/g, "\n").trim();
+  if (!normalized) return fallbackTitle;
+
+  const endMarker =
+    /(?:Primer comentario fijado|Checklist r[aá]pido antes de publicar|Notas internas)\b/i;
+  const endMatch = endMarker.exec(normalized);
+  const sliced = (endMatch ? normalized.slice(0, endMatch.index) : normalized).trim();
+
+  const cleanedLines = sliced
+    .split("\n")
+    .filter((line) => {
+      const t = line.trim();
+      if (/^[=\-_*|]{3,}$/.test(t)) return false;
+      if (/^DESCRIPCI[OÓ]N\b/i.test(t)) return false;
+      if (/^HASHTAGS\b/i.test(t)) return false;
+      if (/^Reel\s+S\d+\b/i.test(t)) return false;
+      if (/^Pieza:\s/i.test(t)) return false;
+      return true;
+    })
+    .join("\n")
+    .replace(/\n{3,}/g, "\n\n")
+    .trim();
+
+  return (cleanedLines || fallbackTitle).slice(0, 2200);
+}
+
+async function getGoogleAccessToken(): Promise<string> {
+  const res = await fetch("https://oauth2.googleapis.com/token", {
+    method: "POST",
+    headers: { "Content-Type": "application/x-www-form-urlencoded" },
+    body: new URLSearchParams({
+      client_id: requireEnv("GOOGLE_CLIENT_ID"),
+      client_secret: requireEnv("GOOGLE_CLIENT_SECRET"),
+      refresh_token: requireEnv("GOOGLE_REFRESH_TOKEN"),
+      grant_type: "refresh_token",
+    }),
+  });
+  const data = (await res.json()) as { access_token?: string; error_description?: string };
+  if (!res.ok || !data.access_token) {
+    throw new Error(`Google OAuth refresh failed: ${JSON.stringify(data)}`);
+  }
+  return data.access_token;
+}
+
+async function listDriveChildren(token: string, parentId: string): Promise<DriveFile[]> {
+  const q = `'${parentId}' in parents and trashed = false`;
+  const url = `https://www.googleapis.com/drive/v3/files?q=${encodeURIComponent(q)}&orderBy=createdTime&pageSize=25&supportsAllDrives=true&includeItemsFromAllDrives=true&fields=files(id,name,mimeType)`;
+  const res = await fetch(url, { headers: { Authorization: `Bearer ${token}` } });
+  if (!res.ok) throw new Error(`Drive list failed (${res.status}): ${await res.text()}`);
+  const data = (await res.json()) as { files?: DriveFile[] };
+  return (data.files ?? []).filter((f) => !f.name.startsWith("[PUBLICADO]"));
+}
+
+async function sharePublicly(token: string, fileId: string): Promise<void> {
+  const url = `https://www.googleapis.com/drive/v3/files/${fileId}/permissions?supportsAllDrives=true`;
+  const res = await fetch(url, {
+    method: "POST",
+    headers: {
+      Authorization: `Bearer ${token}`,
+      "Content-Type": "application/json",
+    },
+    body: JSON.stringify({ role: "reader", type: "anyone" }),
+  });
+  if (!res.ok) throw new Error(`Drive share failed (${res.status}): ${await res.text()}`);
+}
+
+const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
+
+async function publishToInstagram(
+  metaToken: string,
+  videoUrl: string,
+  coverUrl: string | undefined,
+  caption: string,
+): Promise<string> {
+  const createRes = await fetch(`${GRAPH_API_BASE}/${INSTAGRAM_PAGE_ID}/media`, {
+    method: "POST",
+    headers: {
+      Authorization: `Bearer ${metaToken}`,
+      "Content-Type": "application/json",
+    },
+    body: JSON.stringify({
+      media_type: "REELS",
+      video_url: videoUrl,
+      ...(coverUrl ? { cover_url: coverUrl } : {}),
+      caption,
+    }),
+  });
+  const createData = (await createRes.json()) as { id?: string };
+  if (!createRes.ok || !createData.id) {
+    throw new Error(`IG container failed: ${JSON.stringify(createData)}`);
+  }
+
+  for (let i = 0; i < 8; i++) {
+    await sleep(15_000);
+    const stRes = await fetch(
+      `${GRAPH_API_BASE}/${createData.id}?fields=status_code,status`,
+      { headers: { Authorization: `Bearer ${metaToken}` } },
+    );
+    const st = (await stRes.json()) as { status_code?: string; status?: string };
+    if (st.status_code === "FINISHED") break;
+    if (st.status_code === "ERROR") throw new Error(`IG processing error: ${st.status}`);
+  }
+
+  const pubRes = await fetch(`${GRAPH_API_BASE}/${INSTAGRAM_PAGE_ID}/media_publish`, {
+    method: "POST",
+    headers: {
+      Authorization: `Bearer ${metaToken}`,
+      "Content-Type": "application/json",
+    },
+    body: JSON.stringify({ creation_id: createData.id }),
+  });
+  const pubData = (await pubRes.json()) as { id?: string };
+  if (!pubRes.ok || !pubData.id) {
+    throw new Error(`IG media_publish failed: ${JSON.stringify(pubData)}`);
+  }
+  return pubData.id;
+}
+
+async function publishToFacebook(
+  metaToken: string,
+  videoUrl: string,
+  title: string,
+  description: string,
+): Promise<string> {
+  const res = await fetch(`${GRAPH_API_BASE}/${FACEBOOK_PAGE_ID}/videos`, {
+    method: "POST",
+    headers: {
+      Authorization: `Bearer ${metaToken}`,
+      "Content-Type": "application/json",
+    },
+    body: JSON.stringify({ file_url: videoUrl, title, description }),
+  });
+  const data = (await res.json()) as { id?: string };
+  if (!res.ok || !data.id) {
+    throw new Error(`FB Page video failed: ${JSON.stringify(data)}`);
+  }
+  return data.id;
+}
+
+async function publishToTikTokViaBuffer(
+  bufferToken: string,
+  videoUrl: string,
+  text: string,
+): Promise<void> {
+  const params = new URLSearchParams();
+  params.append("profile_ids[]", BUFFER_TIKTOK_PROFILE_ID);
+  params.append("text", text);
+  params.append("now", "true");
+  params.append("media[video]", videoUrl);
+
+  const res = await fetch("https://api.bufferapp.com/1/updates/create.json", {
+    method: "POST",
+    headers: {
+      Authorization: `Bearer ${bufferToken}`,
+      "Content-Type": "application/x-www-form-urlencoded",
+    },
+    body: params,
+  });
+  const data = await res.json();
+  if (!res.ok) {
+    throw new Error(`Buffer TikTok publish failed: ${JSON.stringify(data)}`);
+  }
+}
+
+async function main(): Promise<void> {
+  const googleToken = await getGoogleAccessToken();
+  const metaToken = requireEnv("META_ACCESS_TOKEN");
+  const bufferToken = requireEnv("BUFFER_ACCESS_TOKEN");
+
+  const rootItems = await listDriveChildren(googleToken, PENDING_FOLDER_ID);
+  if (rootItems.length === 0) {
+    console.log("No pending videos found. Exiting cleanly.");
+    return;
+  }
+
+  const folder = rootItems.find((f) => f.mimeType === "application/vnd.google-apps.folder");
+  const items = folder ? await listDriveChildren(googleToken, folder.id) : rootItems;
+
+  const videoFile = items.find(
+    (f) => f.mimeType.startsWith("video/") || /\.(mp4|mov|m4v|mkv|webm)$/i.test(f.name),
+  );
+  if (!videoFile) {
+    console.log("No video file found in pending folder. Exiting cleanly.");
+    return;
+  }
+
+  const coverFile = items.find(
+    (f) => f.mimeType.startsWith("image/") || /\.(png|jpe?g|webp)$/i.test(f.name),
+  );
+  const docFile = items.find(
+    (f) =>
+      f.mimeType === "application/vnd.google-apps.document" ||
+      f.mimeType === "text/plain" ||
+      /\.(txt|md)$/i.test(f.name),
+  );
+
+  const fallbackTitle = videoFile.name.replace(/\.[^.]+$/, "");
+  let caption = fallbackTitle;
+  if (docFile) {
+    const docUrl =
+      docFile.mimeType === "application/vnd.google-apps.document"
+        ? `https://www.googleapis.com/drive/v3/files/${docFile.id}/export?mimeType=text/plain`
+        : `https://www.googleapis.com/drive/v3/files/${docFile.id}?alt=media&supportsAllDrives=true`;
+    const docRes = await fetch(docUrl, { headers: { Authorization: `Bearer ${googleToken}` } });
+    if (docRes.ok) {
+      caption = extractCaptionAndHashtags(await docRes.text(), fallbackTitle);
+    }
+  }
+
+  await sharePublicly(googleToken, videoFile.id);
+  if (coverFile) await sharePublicly(googleToken, coverFile.id);
+
+  const videoUrl = `https://drive.google.com/uc?export=download&id=${videoFile.id}`;
+  const coverUrl = coverFile
+    ? `https://drive.google.com/uc?export=download&id=${coverFile.id}`
+    : undefined;
+
+  const igId = await publishToInstagram(metaToken, videoUrl, coverUrl, caption);
+  console.log("Published to Instagram:", igId);
+
+  const fbId = await publishToFacebook(metaToken, videoUrl, fallbackTitle, caption);
+  console.log("Published to Facebook Page:", fbId);
+
+  await publishToTikTokViaBuffer(bufferToken, videoUrl, caption);
+  console.log("Published to TikTok via Buffer.");
+
+  const targets = folder
+    ? [{ id: folder.id, name: folder.name }]
+    : [videoFile, coverFile, docFile].filter((x): x is DriveFile => Boolean(x));
+
+  for (const item of targets) {
+    const moveRes = await fetch(
+      `https://www.googleapis.com/drive/v3/files/${item.id}?addParents=${PUBLISHED_FOLDER_ID}&removeParents=${PENDING_FOLDER_ID}&supportsAllDrives=true`,
+      { method: "PATCH", headers: { Authorization: `Bearer ${googleToken}` } },
+    );
+    if (!moveRes.ok) {
+      await fetch(`https://www.googleapis.com/drive/v3/files/${item.id}?supportsAllDrives=true`, {
+        method: "PATCH",
+        headers: {
+          Authorization: `Bearer ${googleToken}`,
+          "Content-Type": "application/json",
+        },
+        body: JSON.stringify({ name: `[PUBLICADO] ${item.name}` }),
+      });
+    }
+  }
+}
+
+main().catch((err) => {
+  console.error(err);
+  process.exit(1);
+});
