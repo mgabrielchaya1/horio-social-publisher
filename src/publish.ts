@@ -212,6 +212,8 @@ async function main(): Promise<void> {
   const metaToken = requireEnv("META_ACCESS_TOKEN");
   const bufferToken = requireEnv("BUFFER_ACCESS_TOKEN");
 
+  await trashLeftovers(googleToken);
+
   const rootItems = await listDriveChildren(googleToken, PENDING_FOLDER_ID);
   if (rootItems.length === 0) {
     console.log("No pending videos found. Exiting cleanly.");
@@ -276,6 +278,27 @@ async function main(): Promise<void> {
 
   for (const item of targets) {
     await cleanUpPublished(googleToken, item);
+  }
+}
+
+// Manda a la papelera lo que quedo marcado como "[PUBLICADO]" en corridas viejas.
+async function trashLeftovers(token: string): Promise<void> {
+  const q = `'${PENDING_FOLDER_ID}' in parents and trashed = false and name contains '[PUBLICADO]'`;
+  const url = `https://www.googleapis.com/drive/v3/files?q=${encodeURIComponent(q)}&pageSize=100&supportsAllDrives=true&includeItemsFromAllDrives=true&fields=files(id,name)`;
+  const res = await fetch(url, { headers: { Authorization: `Bearer ${token}` } });
+  if (!res.ok) {
+    console.warn(`No se pudieron listar los sobrantes (${res.status}): ${await res.text()}`);
+    return;
+  }
+  const data = (await res.json()) as { files?: { id: string; name: string }[] };
+  for (const f of (data.files ?? []).filter((x) => x.name.startsWith("[PUBLICADO]"))) {
+    const del = await fetch(`https://www.googleapis.com/drive/v3/files/${f.id}?supportsAllDrives=true`, {
+      method: "PATCH",
+      headers: { Authorization: `Bearer ${token}`, "Content-Type": "application/json" },
+      body: JSON.stringify({ trashed: true }),
+    });
+    if (del.ok) console.log(`Sobrante enviado a la papelera: ${f.name}`);
+    else console.warn(`No se pudo mandar a la papelera ${f.name} (${del.status}): ${await del.text()}`);
   }
 }
 
