@@ -5,7 +5,11 @@ interface DriveFile {
 }
 
 const PENDING_FOLDER_ID = process.env.PENDING_FOLDER_ID ?? "1eLWE5P_DujBPEU_Ql5rmkeE1RBRl1gQ8";
-const PUBLISHED_FOLDER_ID = process.env.PUBLISHED_FOLDER_ID ?? "1QPx4yzE3jfVrbZiQf2QHqiBqUUkyFrAQ";
+// Carpeta "_Archivo (para borrar)". Solo se usa si no se puede mandar a la papelera.
+const PUBLISHED_FOLDER_ID = process.env.PUBLISHED_FOLDER_ID ?? "1o5VcnT4vi-ZliSt9AibpuD8wBB2rS4XM";
+// "trash" (por defecto): lo publicado va a la papelera de Drive (se recupera hasta 30 dias).
+// "archive": se mueve a la carpeta de archivo.
+const CLEANUP_MODE = (process.env.CLEANUP_MODE ?? "trash").trim().toLowerCase();
 const INSTAGRAM_PAGE_ID = process.env.INSTAGRAM_PAGE_ID ?? "17841442370988386";
 const FACEBOOK_PAGE_ID = process.env.FACEBOOK_PAGE_ID ?? "1557016144156183";
 const BUFFER_TIKTOK_PROFILE_ID = process.env.BUFFER_TIKTOK_PROFILE_ID?.trim();
@@ -259,7 +263,8 @@ async function main(): Promise<void> {
   const igId = await publishToInstagram(metaToken, videoUrl, coverUrl, caption);
   console.log("Published to Instagram:", igId);
 
-  const fbId = await publishToFacebook(metaToken, videoUrl, fallbackTitle, caption);
+  const fbTitle = (caption.split("\n").find((l) => l.trim()) ?? fallbackTitle).trim().slice(0, 100);
+  const fbId = await publishToFacebook(metaToken, videoUrl, fbTitle, caption);
   console.log("Published to Facebook Page:", fbId);
 
   await publishToTikTokViaBuffer(bufferToken, videoUrl, caption);
@@ -270,21 +275,45 @@ async function main(): Promise<void> {
     : [videoFile, coverFile, docFile].filter((x): x is DriveFile => Boolean(x));
 
   for (const item of targets) {
-    const moveRes = await fetch(
-      `https://www.googleapis.com/drive/v3/files/${item.id}?addParents=${PUBLISHED_FOLDER_ID}&removeParents=${PENDING_FOLDER_ID}&supportsAllDrives=true`,
-      { method: "PATCH", headers: { Authorization: `Bearer ${googleToken}` } },
-    );
-    if (!moveRes.ok) {
-      await fetch(`https://www.googleapis.com/drive/v3/files/${item.id}?supportsAllDrives=true`, {
-        method: "PATCH",
-        headers: {
-          Authorization: `Bearer ${googleToken}`,
-          "Content-Type": "application/json",
-        },
-        body: JSON.stringify({ name: `[PUBLICADO] ${item.name}` }),
-      });
-    }
+    await cleanUpPublished(googleToken, item);
   }
+}
+
+// Saca de "Listo para Publicar HOY" todo lo que ya se publico, para que la carpeta
+// quede vacia y nadie tenga que moverlo a mano.
+async function cleanUpPublished(token: string, item: { id: string; name: string }): Promise<void> {
+  const base = `https://www.googleapis.com/drive/v3/files/${item.id}`;
+  const json = { Authorization: `Bearer ${token}`, "Content-Type": "application/json" };
+
+  if (CLEANUP_MODE !== "archive") {
+    const trashRes = await fetch(`${base}?supportsAllDrives=true`, {
+      method: "PATCH",
+      headers: json,
+      body: JSON.stringify({ trashed: true }),
+    });
+    if (trashRes.ok) {
+      console.log(`Enviado a la papelera: ${item.name}`);
+      return;
+    }
+    console.warn(`No se pudo mandar a la papelera ${item.name} (${trashRes.status}): ${await trashRes.text()}`);
+  }
+
+  const moveRes = await fetch(
+    `${base}?addParents=${PUBLISHED_FOLDER_ID}&removeParents=${PENDING_FOLDER_ID}&supportsAllDrives=true`,
+    { method: "PATCH", headers: { Authorization: `Bearer ${token}` } },
+  );
+  if (moveRes.ok) {
+    console.log(`Movido al archivo: ${item.name}`);
+    return;
+  }
+  console.warn(`No se pudo mover ${item.name} (${moveRes.status}): ${await moveRes.text()}`);
+
+  await fetch(`${base}?supportsAllDrives=true`, {
+    method: "PATCH",
+    headers: json,
+    body: JSON.stringify({ name: `[PUBLICADO] ${item.name}` }),
+  });
+  console.warn(`Quedo renombrado como [PUBLICADO] ${item.name}`);
 }
 
 main().catch((err) => {
