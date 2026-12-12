@@ -262,15 +262,40 @@ async function main(): Promise<void> {
     ? `https://drive.google.com/uc?export=download&id=${coverFile.id}`
     : undefined;
 
-  const igId = await publishToInstagram(metaToken, videoUrl, coverUrl, caption);
-  console.log("Published to Instagram:", igId);
-
+  // Cada red se publica por separado: si una falla, las otras salen igual.
+  // Lo que ya salio queda anotado en el video (Drive appProperties), asi la proxima
+  // corrida solo reintenta la red que fallo y no duplica en las demas.
+  const done = await getPublishedNetworks(googleToken, videoFile.id);
   const fbTitle = (caption.split("\n").find((l) => l.trim()) ?? fallbackTitle).trim().slice(0, 100);
-  const fbId = await publishToFacebook(metaToken, videoUrl, fbTitle, caption);
-  console.log("Published to Facebook Page:", fbId);
+  const networks: { key: Network; label: string; run: () => Promise<string | void> }[] = [
+    { key: "instagram", label: "Instagram", run: () => publishToInstagram(metaToken, videoUrl, coverUrl, caption) },
+    { key: "facebook", label: "Facebook Page", run: () => publishToFacebook(metaToken, videoUrl, fbTitle, caption) },
+    { key: "tiktok", label: "TikTok via Buffer", run: () => publishToTikTokViaBuffer(bufferToken, videoUrl, caption) },
+  ];
 
-  await publishToTikTokViaBuffer(bufferToken, videoUrl, caption);
-  console.log("Published to TikTok via Buffer.");
+  const failures: string[] = [];
+  for (const net of networks) {
+    if (done.has(net.key)) {
+      console.log(`Ya estaba publicado en ${net.label}, se saltea.`);
+      continue;
+    }
+    try {
+      const id = await net.run();
+      console.log(`Published to ${net.label}:`, id ?? "ok");
+      done.add(net.key);
+      await savePublishedNetworks(googleToken, videoFile.id, done);
+    } catch (err) {
+      console.error(`Fallo ${net.label}:`, err instanceof Error ? err.message : err);
+      failures.push(net.label);
+    }
+  }
+
+  if (failures.length > 0) {
+    // No se limpia la carpeta: el video queda para reintentar solo lo que fallo.
+    throw new Error(
+      `No se pudo publicar en: ${failures.join(", ")}. El video queda en la carpeta y la proxima corrida reintenta solo esas redes.`,
+    );
+  }
 
   const targets = folder
     ? [{ id: folder.id, name: folder.name }]
@@ -279,6 +304,31 @@ async function main(): Promise<void> {
   for (const item of targets) {
     await cleanUpPublished(googleToken, item);
   }
+}
+
+type Network = "instagram" | "facebook" | "tiktok";
+
+async function getPublishedNetworks(token: string, fileId: string): Promise<Set<Network>> {
+  const res = await fetch(
+    `https://www.googleapis.com/drive/v3/files/${fileId}?fields=appProperties&supportsAllDrives=true`,
+    { headers: { Authorization: `Bearer ${token}` } },
+  );
+  if (!res.ok) {
+    console.warn(`No se pudo leer que redes ya tienen este video (${res.status}).`);
+    return new Set();
+  }
+  const data = (await res.json()) as { appProperties?: Record<string, string> };
+  const raw = data.appProperties?.horio_published ?? "";
+  return new Set(raw.split(",").filter(Boolean) as Network[]);
+}
+
+async function savePublishedNetworks(token: string, fileId: string, done: Set<Network>): Promise<void> {
+  const res = await fetch(`https://www.googleapis.com/drive/v3/files/${fileId}?supportsAllDrives=true`, {
+    method: "PATCH",
+    headers: { Authorization: `Bearer ${token}`, "Content-Type": "application/json" },
+    body: JSON.stringify({ appProperties: { horio_published: [...done].join(",") } }),
+  });
+  if (!res.ok) console.warn(`No se pudo anotar las redes publicadas (${res.status}): ${await res.text()}`);
 }
 
 // Manda a la papelera lo que quedo marcado como "[PUBLICADO]" en corridas viejas.
