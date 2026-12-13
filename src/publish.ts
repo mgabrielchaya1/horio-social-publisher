@@ -2,6 +2,7 @@ interface DriveFile {
   id: string;
   name: string;
   mimeType: string;
+  createdTime?: string;
 }
 
 const PENDING_FOLDER_ID = process.env.PENDING_FOLDER_ID ?? "1eLWE5P_DujBPEU_Ql5rmkeE1RBRl1gQ8";
@@ -68,7 +69,7 @@ async function getGoogleAccessToken(): Promise<string> {
 
 async function listDriveChildren(token: string, parentId: string): Promise<DriveFile[]> {
   const q = `'${parentId}' in parents and trashed = false`;
-  const url = `https://www.googleapis.com/drive/v3/files?q=${encodeURIComponent(q)}&orderBy=createdTime&pageSize=25&supportsAllDrives=true&includeItemsFromAllDrives=true&fields=files(id,name,mimeType)`;
+  const url = `https://www.googleapis.com/drive/v3/files?q=${encodeURIComponent(q)}&orderBy=createdTime&pageSize=100&supportsAllDrives=true&includeItemsFromAllDrives=true&fields=files(id,name,mimeType,createdTime)`;
   const res = await fetch(url, { headers: { Authorization: `Bearer ${token}` } });
   if (!res.ok) throw new Error(`Drive list failed (${res.status}): ${await res.text()}`);
   const data = (await res.json()) as { files?: DriveFile[] };
@@ -207,69 +208,111 @@ async function publishToTikTokViaBuffer(
   }
 }
 
-async function main(): Promise<void> {
-  const googleToken = await getGoogleAccessToken();
-  const metaToken = requireEnv("META_ACCESS_TOKEN");
-  const bufferToken = requireEnv("BUFFER_ACCESS_TOKEN");
-
-  await trashLeftovers(googleToken);
-
-  const rootItems = await listDriveChildren(googleToken, PENDING_FOLDER_ID);
-  if (rootItems.length === 0) {
-    console.log("No pending videos found. Exiting cleanly.");
-    return;
+// Facebook pide una clave de la Pagina para publicar en ella. Con la clave del usuario
+// del sistema se pide la de la Pagina; si no se puede, se usa la misma clave.
+async function getFacebookPageToken(metaToken: string): Promise<string> {
+  try {
+    const res = await fetch(`${GRAPH_API_BASE}/${FACEBOOK_PAGE_ID}?fields=access_token`, {
+      headers: { Authorization: `Bearer ${metaToken}` },
+    });
+    const data = (await res.json()) as { access_token?: string };
+    if (res.ok && data.access_token) return data.access_token;
+    console.warn("No se obtuvo la clave de la Pagina de Facebook; se usa la del usuario del sistema.");
+  } catch {
+    console.warn("No se pudo pedir la clave de la Pagina de Facebook; se usa la del usuario del sistema.");
   }
+  return metaToken;
+}
 
-  const folder = rootItems.find((f) => f.mimeType === "application/vnd.google-apps.folder");
-  const items = folder ? await listDriveChildren(googleToken, folder.id) : rootItems;
+const isVideo = (f: DriveFile) => f.mimeType.startsWith("video/") || /\.(mp4|mov|m4v|mkv|webm)$/i.test(f.name);
+const isImage = (f: DriveFile) => f.mimeType.startsWith("image/") || /\.(png|jpe?g|webp)$/i.test(f.name);
+const isDoc = (f: DriveFile) =>
+  f.mimeType === "application/vnd.google-apps.document" || f.mimeType === "text/plain" || /\.(txt|md)$/i.test(f.name);
 
-  const videoFile = items.find(
-    (f) => f.mimeType.startsWith("video/") || /\.(mp4|mov|m4v|mkv|webm)$/i.test(f.name),
-  );
-  if (!videoFile) {
-    console.log("No video file found in pending folder. Exiting cleanly.");
-    return;
-  }
-
-  const coverFile = items.find(
-    (f) => f.mimeType.startsWith("image/") || /\.(png|jpe?g|webp)$/i.test(f.name),
-  );
-  const docFile = items.find(
-    (f) =>
-      f.mimeType === "application/vnd.google-apps.document" ||
-      f.mimeType === "text/plain" ||
-      /\.(txt|md)$/i.test(f.name),
-  );
-
-  const fallbackTitle = videoFile.name.replace(/\.[^.]+$/, "");
-  let caption = fallbackTitle;
-  if (docFile) {
-    const docUrl =
-      docFile.mimeType === "application/vnd.google-apps.document"
-        ? `https://www.googleapis.com/drive/v3/files/${docFile.id}/export?mimeType=text/plain`
-        : `https://www.googleapis.com/drive/v3/files/${docFile.id}?alt=media&supportsAllDrives=true`;
-    const docRes = await fetch(docUrl, { headers: { Authorization: `Bearer ${googleToken}` } });
-    if (docRes.ok) {
-      caption = extractCaptionAndHashtags(await docRes.text(), fallbackTitle);
+// Cada video viene con su portada y su texto, subidos al mismo tiempo. Se busca el
+// archivo creado mas cerca del video (dentro de 10 minutos) que nadie haya tomado ya.
+function closestTo(video: DriveFile, pool: DriveFile[], taken: Set<string>): DriveFile | undefined {
+  const t = Date.parse(video.createdTime ?? "");
+  let best: DriveFile | undefined;
+  let bestDiff = Infinity;
+  for (const f of pool) {
+    if (taken.has(f.id)) continue;
+    const diff = Math.abs(Date.parse(f.createdTime ?? "") - t);
+    if (Number.isFinite(diff) && diff < bestDiff) {
+      best = f;
+      bestDiff = diff;
     }
   }
+  return best && bestDiff <= 10 * 60_000 ? best : undefined;
+}
 
-  await sharePublicly(googleToken, videoFile.id);
-  if (coverFile) await sharePublicly(googleToken, coverFile.id);
+interface PendingSet {
+  video: DriveFile;
+  cover?: DriveFile;
+  doc?: DriveFile;
+  folder?: DriveFile;
+}
 
-  const videoUrl = `https://drive.google.com/uc?export=download&id=${videoFile.id}`;
-  const coverUrl = coverFile
-    ? `https://drive.google.com/uc?export=download&id=${coverFile.id}`
-    : undefined;
+async function collectPending(googleToken: string): Promise<PendingSet[]> {
+  const rootItems = await listDriveChildren(googleToken, PENDING_FOLDER_ID);
+  const sets: PendingSet[] = [];
+
+  for (const folder of rootItems.filter((f) => f.mimeType === "application/vnd.google-apps.folder")) {
+    const items = await listDriveChildren(googleToken, folder.id);
+    const video = items.find(isVideo);
+    if (video) sets.push({ video, cover: items.find(isImage), doc: items.find(isDoc), folder });
+  }
+
+  const videos = rootItems.filter(isVideo);
+  const images = rootItems.filter(isImage);
+  const docs = rootItems.filter(isDoc);
+  const taken = new Set<string>();
+  for (const video of videos) {
+    const cover = closestTo(video, images, taken);
+    const doc = closestTo(video, docs, taken);
+    if (cover) taken.add(cover.id);
+    if (doc) taken.add(doc.id);
+    sets.push({ video, cover, doc });
+  }
+  return sets;
+}
+
+async function readCaption(googleToken: string, doc: DriveFile | undefined, fallbackTitle: string): Promise<string> {
+  if (!doc) return fallbackTitle;
+  const docUrl =
+    doc.mimeType === "application/vnd.google-apps.document"
+      ? `https://www.googleapis.com/drive/v3/files/${doc.id}/export?mimeType=text/plain`
+      : `https://www.googleapis.com/drive/v3/files/${doc.id}?alt=media&supportsAllDrives=true`;
+  const docRes = await fetch(docUrl, { headers: { Authorization: `Bearer ${googleToken}` } });
+  return docRes.ok ? extractCaptionAndHashtags(await docRes.text(), fallbackTitle) : fallbackTitle;
+}
+
+async function publishSet(
+  googleToken: string,
+  metaToken: string,
+  pageToken: string,
+  bufferToken: string,
+  set: PendingSet,
+): Promise<string[]> {
+  const { video, cover, doc, folder } = set;
+  console.log(`\n=== ${video.name} (portada: ${cover?.name ?? "sin portada"}, texto: ${doc ? "si" : "no"}) ===`);
+  const fallbackTitle = video.name.replace(/\.[^.]+$/, "");
+  const caption = await readCaption(googleToken, doc, fallbackTitle);
+
+  await sharePublicly(googleToken, video.id);
+  if (cover) await sharePublicly(googleToken, cover.id);
+
+  const videoUrl = `https://drive.google.com/uc?export=download&id=${video.id}`;
+  const coverUrl = cover ? `https://drive.google.com/uc?export=download&id=${cover.id}` : undefined;
 
   // Cada red se publica por separado: si una falla, las otras salen igual.
   // Lo que ya salio queda anotado en el video (Drive appProperties), asi la proxima
   // corrida solo reintenta la red que fallo y no duplica en las demas.
-  const done = await getPublishedNetworks(googleToken, videoFile.id);
+  const done = await getPublishedNetworks(googleToken, video.id);
   const fbTitle = (caption.split("\n").find((l) => l.trim()) ?? fallbackTitle).trim().slice(0, 100);
   const networks: { key: Network; label: string; run: () => Promise<string | void> }[] = [
     { key: "instagram", label: "Instagram", run: () => publishToInstagram(metaToken, videoUrl, coverUrl, caption) },
-    { key: "facebook", label: "Facebook Page", run: () => publishToFacebook(metaToken, videoUrl, fbTitle, caption) },
+    { key: "facebook", label: "Facebook Page", run: () => publishToFacebook(pageToken, videoUrl, fbTitle, caption) },
     { key: "tiktok", label: "TikTok via Buffer", run: () => publishToTikTokViaBuffer(bufferToken, videoUrl, caption) },
   ];
 
@@ -283,7 +326,7 @@ async function main(): Promise<void> {
       const id = await net.run();
       console.log(`Published to ${net.label}:`, id ?? "ok");
       done.add(net.key);
-      await savePublishedNetworks(googleToken, videoFile.id, done);
+      await savePublishedNetworks(googleToken, video.id, done);
     } catch (err) {
       console.error(`Fallo ${net.label}:`, err instanceof Error ? err.message : err);
       failures.push(net.label);
@@ -291,18 +334,46 @@ async function main(): Promise<void> {
   }
 
   if (failures.length > 0) {
-    // No se limpia la carpeta: el video queda para reintentar solo lo que fallo.
-    throw new Error(
-      `No se pudo publicar en: ${failures.join(", ")}. El video queda en la carpeta y la proxima corrida reintenta solo esas redes.`,
-    );
+    // No se limpia: el video queda para reintentar solo lo que fallo.
+    return failures.map((f) => `${video.name}: ${f}`);
   }
 
-  const targets = folder
-    ? [{ id: folder.id, name: folder.name }]
-    : [videoFile, coverFile, docFile].filter((x): x is DriveFile => Boolean(x));
-
+  const targets = folder ? [folder] : [video, cover, doc].filter((x): x is DriveFile => Boolean(x));
   for (const item of targets) {
     await cleanUpPublished(googleToken, item);
+  }
+  return [];
+}
+
+async function main(): Promise<void> {
+  const googleToken = await getGoogleAccessToken();
+  const metaToken = requireEnv("META_ACCESS_TOKEN");
+  const bufferToken = requireEnv("BUFFER_ACCESS_TOKEN");
+
+  await trashLeftovers(googleToken);
+
+  const sets = await collectPending(googleToken);
+  if (sets.length === 0) {
+    console.log("No pending videos found. Exiting cleanly.");
+    return;
+  }
+  console.log(`Videos pendientes: ${sets.length}`);
+
+  const pageToken = await getFacebookPageToken(metaToken);
+  const failures: string[] = [];
+  for (const set of sets) {
+    try {
+      failures.push(...(await publishSet(googleToken, metaToken, pageToken, bufferToken, set)));
+    } catch (err) {
+      console.error(`Fallo ${set.video.name}:`, err instanceof Error ? err.message : err);
+      failures.push(`${set.video.name}: error general`);
+    }
+  }
+
+  if (failures.length > 0) {
+    throw new Error(
+      `No se pudo publicar en: ${failures.join("; ")}. Esos videos quedan en la carpeta y la proxima corrida reintenta solo esas redes.`,
+    );
   }
 }
 
