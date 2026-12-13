@@ -1,0 +1,44 @@
+name: Meta token check (read only)
+
+on:
+  push:
+    branches: [claude/meta-token-check]
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    timeout-minutes: 3
+    steps:
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+      - name: Read-only checks against Graph API (no posting)
+        env:
+          META_ACCESS_TOKEN: ${{ secrets.META_ACCESS_TOKEN }}
+          INSTAGRAM_PAGE_ID: ${{ vars.INSTAGRAM_PAGE_ID || '17841442370988386' }}
+          FACEBOOK_PAGE_ID: ${{ vars.FACEBOOK_PAGE_ID || '1557016144156183' }}
+        run: |
+          cat > check.mjs <<'JS'
+          const T = process.env.META_ACCESS_TOKEN?.trim();
+          const B = "https://graph.facebook.com/v21.0";
+          const PAGE = process.env.FACEBOOK_PAGE_ID, IG = process.env.INSTAGRAM_PAGE_ID;
+          if (!T) { console.log("RESULT secret_present=false"); process.exit(1); }
+          console.log("RESULT secret_present=true length=" + T.length);
+          async function get(path) {
+            const r = await fetch(`${B}/${path}`, { headers: { Authorization: `Bearer ${T}` } });
+            return { ok: r.ok, body: await r.json() };
+          }
+          const err = (b) => b?.error ? `${b.error.code}/${b.error.error_subcode ?? "-"}: ${b.error.message}` : "";
+          const me = await get("me?fields=id,name");
+          console.log("RESULT me ok=" + me.ok + " " + (me.ok ? `${me.body.name} (${me.body.id})` : err(me.body)));
+          const perms = await get("me/permissions");
+          if (perms.ok) console.log("RESULT granted=" + perms.body.data.filter(p => p.status === "granted").map(p => p.permission).join(","));
+          else console.log("RESULT permissions error " + err(perms.body));
+          const page = await get(`${PAGE}?fields=id,name,access_token`);
+          console.log("RESULT page ok=" + page.ok + " " + (page.ok ? `${page.body.name} (${page.body.id}) page_token_available=${Boolean(page.body.access_token)}` : err(page.body)));
+          const ig = await get(`${IG}?fields=id,username`);
+          console.log("RESULT instagram ok=" + ig.ok + " " + (ig.ok ? `@${ig.body.username} (${ig.body.id})` : err(ig.body)));
+          const lim = await get(`${IG}/content_publishing_limit?fields=quota_usage,config`);
+          console.log("RESULT ig_publishing_limit ok=" + lim.ok + " " + (lim.ok ? JSON.stringify(lim.body.data) : err(lim.body)));
+          JS
+          node check.mjs
