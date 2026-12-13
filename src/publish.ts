@@ -308,18 +308,26 @@ async function main(): Promise<void> {
 
 type Network = "instagram" | "facebook" | "tiktok";
 
+// Videos que ya salieron en alguna red por fuera del publicador (por ejemplo, a mano por Buffer).
+// El publicador los trata como ya publicados en esas redes y no los repite.
+const PUBLISHED_OUTSIDE_PUBLISHER: Record<string, Network[]> = {
+  "1XhMzJSE6JabpujY6GnmNNp9Wnip-3R4B": ["tiktok"], // mostrador_alta_rapida, TikTok 13-12
+  "1liPV7VVycLNinSxt8V7LYzUri922-k0l": ["tiktok"], // salud_salina_clinica, TikTok 13-12
+};
+
 async function getPublishedNetworks(token: string, fileId: string): Promise<Set<Network>> {
+  const manual = PUBLISHED_OUTSIDE_PUBLISHER[fileId] ?? [];
   const res = await fetch(
     `https://www.googleapis.com/drive/v3/files/${fileId}?fields=appProperties&supportsAllDrives=true`,
     { headers: { Authorization: `Bearer ${token}` } },
   );
   if (!res.ok) {
     console.warn(`No se pudo leer que redes ya tienen este video (${res.status}).`);
-    return new Set();
+    return new Set(manual);
   }
   const data = (await res.json()) as { appProperties?: Record<string, string> };
   const raw = data.appProperties?.horio_published ?? "";
-  return new Set(raw.split(",").filter(Boolean) as Network[]);
+  return new Set([...(raw.split(",").filter(Boolean) as Network[]), ...manual]);
 }
 
 async function savePublishedNetworks(token: string, fileId: string, done: Set<Network>): Promise<void> {
