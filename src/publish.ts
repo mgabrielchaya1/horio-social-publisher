@@ -22,31 +22,56 @@ function requireEnv(name: string): string {
   return val;
 }
 
+// Lineas que son notas para Gabriel (encabezados, instrucciones), nunca texto para el publico.
+const INTERNAL_HEADER =
+  /^(?:copy|caption|descripci[oó]n|texto|hashtags?|pieza|formato|cuenta|reel|gui[oó]n|notas?)(?:\s+(?:para|de|del|en|listos?|s\d+)\b.*|\s*[:(—–-].*|\s*\(\d+\)\s*|\s*)$/i;
+const INTERNAL_PHRASE =
+  /copiar\s+y\s+pegar|listos?\s+para\s+(?:copiar|pegar)|notas?\s+internas?|primer\s+comentario\s+fijado/i;
+
+function isInternalLine(line: string): boolean {
+  const t = line.trim();
+  if (!t) return false;
+  if (/^[=\-_*|.·•]{3,}$/.test(t)) return true; // separadores
+  if (/^#{1,6}\s/.test(t)) return true; // titulos tipo "# Descripcion lista..."
+  if (/^\(.*\)$|^\[.*\]$/.test(t)) return true; // linea entera entre parentesis o corchetes
+  if (t.length <= 90 && INTERNAL_HEADER.test(t)) return true;
+  if (t.length <= 120 && INTERNAL_PHRASE.test(t)) return true;
+  return false;
+}
+
 function extractCaptionAndHashtags(rawText: string, fallbackTitle: string): string {
-  const normalized = rawText.replace(/\r\n/g, "\n").trim();
+  // Google Docs exporta los saltos suaves como \v: si no se convierten, el
+  // encabezado queda pegado al texto en la misma linea y no se puede filtrar.
+  const normalized = rawText
+    .replace(/^\uFEFF/, "")
+    .replace(/\r\n?|[\v\f\u2028\u2029]/g, "\n")
+    .trim();
   if (!normalized) return fallbackTitle;
 
   const endMarker =
-    /(?:Primer comentario fijado|Checklist r[aá]pido antes de publicar|Notas internas)\b/i;
+    /(?:Primer comentario fijado|Checklist r[aá]pido antes de publicar|Notas internas|Notas para (?:vos|Gabriel))\b/i;
   const endMatch = endMarker.exec(normalized);
-  const sliced = (endMatch ? normalized.slice(0, endMatch.index) : normalized).trim();
+  let sliced = (endMatch ? normalized.slice(0, endMatch.index) : normalized).trim();
 
-  const cleanedLines = sliced
+  // Encabezado pegado al principio del texto, p. ej.
+  // "COPY PARA INSTAGRAM REELS (LISTO PARA COPIAR Y PEGAR) Si tenes un..."
+  sliced = sliced.replace(/^[^\n.!?¿¡]{0,100}?copiar\s+y\s+pegar\s*\)?\s*[:.\-—–]?\s*/i, "");
+
+  const cleaned = sliced
     .split("\n")
-    .filter((line) => {
-      const t = line.trim();
-      if (/^[=\-_*|]{3,}$/.test(t)) return false;
-      if (/^DESCRIPCI[OÓ]N\b/i.test(t)) return false;
-      if (/^HASHTAGS\b/i.test(t)) return false;
-      if (/^Reel\s+S\d+\b/i.test(t)) return false;
-      if (/^Pieza:\s/i.test(t)) return false;
-      return true;
-    })
+    .filter((line) => !isInternalLine(line))
     .join("\n")
     .replace(/\n{3,}/g, "\n\n")
     .trim();
 
-  return (cleanedLines || fallbackTitle).slice(0, 2200);
+  // Ultimo control: si todavia queda una nota interna, no se publica ese video.
+  // La corrida falla (llega el mail de GitHub) y el video queda en la carpeta.
+  const leftover = INTERNAL_PHRASE.exec(cleaned);
+  if (leftover) {
+    throw new Error(`El texto todavia tiene una nota interna ("${leftover[0]}"). No se publica: corregir el copy_hashtags.`);
+  }
+
+  return (cleaned || fallbackTitle).slice(0, 2200);
 }
 
 async function getGoogleAccessToken(): Promise<string> {
