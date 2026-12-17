@@ -1,3 +1,5 @@
+import { createSign } from "node:crypto";
+
 interface DriveFile {
   id: string;
   name: string;
@@ -74,7 +76,16 @@ function extractCaptionAndHashtags(rawText: string, fallbackTitle: string): stri
   return (cleaned || fallbackTitle).slice(0, 2200);
 }
 
+// Acceso a Drive. Dos formas:
+// 1) Cuenta de servicio (GOOGLE_SERVICE_ACCOUNT_JSON): no vence nunca. Es la recomendada.
+//    La carpeta "Listo para Publicar HOY" (y "_Archivo (para borrar)") tiene que estar
+//    compartida como Editor con el mail de la cuenta de servicio.
+// 2) Clave de usuario (GOOGLE_REFRESH_TOKEN): mientras la app de Google Cloud siga en
+//    modo "Prueba", Google la vence a los 7 dias.
 async function getGoogleAccessToken(): Promise<string> {
+  const serviceAccount = process.env.GOOGLE_SERVICE_ACCOUNT_JSON?.trim();
+  if (serviceAccount) return getServiceAccountToken(serviceAccount);
+
   const res = await fetch("https://oauth2.googleapis.com/token", {
     method: "POST",
     headers: { "Content-Type": "application/x-www-form-urlencoded" },
@@ -85,10 +96,58 @@ async function getGoogleAccessToken(): Promise<string> {
       grant_type: "refresh_token",
     }),
   });
-  const data = (await res.json()) as { access_token?: string; error_description?: string };
+  const data = (await res.json()) as { access_token?: string; error?: string; error_description?: string };
   if (!res.ok || !data.access_token) {
-    throw new Error(`Google OAuth refresh failed: ${JSON.stringify(data)}`);
+    const hint =
+      data.error === "invalid_grant"
+        ? " -> La clave de Google (GOOGLE_REFRESH_TOKEN) vencio o fue revocada. Cargar una nueva, o mejor usar GOOGLE_SERVICE_ACCOUNT_JSON, que no vence."
+        : "";
+    throw new Error(`Google OAuth refresh failed: ${JSON.stringify(data)}${hint}`);
   }
+  return data.access_token;
+}
+
+const base64url = (input: string | Buffer) => Buffer.from(input).toString("base64url");
+
+async function getServiceAccountToken(rawJson: string): Promise<string> {
+  let key: { client_email?: string; private_key?: string; token_uri?: string };
+  try {
+    key = JSON.parse(rawJson);
+  } catch {
+    throw new Error("GOOGLE_SERVICE_ACCOUNT_JSON no es un JSON valido: pegar el archivo .json completo, tal cual se descargo.");
+  }
+  if (!key.client_email || !key.private_key) {
+    throw new Error("GOOGLE_SERVICE_ACCOUNT_JSON no tiene client_email o private_key: no es la clave de una cuenta de servicio.");
+  }
+  const tokenUri = key.token_uri || "https://oauth2.googleapis.com/token";
+  const now = Math.floor(Date.now() / 1000);
+  const header = base64url(JSON.stringify({ alg: "RS256", typ: "JWT" }));
+  const claims = base64url(
+    JSON.stringify({
+      iss: key.client_email,
+      scope: "https://www.googleapis.com/auth/drive",
+      aud: tokenUri,
+      iat: now,
+      exp: now + 3600,
+    }),
+  );
+  const signer = createSign("RSA-SHA256");
+  signer.update(`${header}.${claims}`);
+  const signature = signer.sign(key.private_key).toString("base64url");
+
+  const res = await fetch(tokenUri, {
+    method: "POST",
+    headers: { "Content-Type": "application/x-www-form-urlencoded" },
+    body: new URLSearchParams({
+      grant_type: "urn:ietf:params:oauth:grant-type:jwt-bearer",
+      assertion: `${header}.${claims}.${signature}`,
+    }),
+  });
+  const data = (await res.json()) as { access_token?: string };
+  if (!res.ok || !data.access_token) {
+    throw new Error(`Google service account login failed: ${JSON.stringify(data)}`);
+  }
+  console.log(`Drive: entrando con la cuenta de servicio ${key.client_email}`);
   return data.access_token;
 }
 
